@@ -1,6 +1,38 @@
+# gflow-miki-cli
+
+> **Upstream Attribution / 开源来源与致谢声明**
+>
+> **`gflow-miki-cli`** is an independently maintained fork of [**ffroliva/gflow-cli**](https://github.com/ffroliva/gflow-cli) (`v0.117.0`, created by [Flavio Oliva](https://github.com/ffroliva) under the [MIT License](./LICENSE)), customized for the **MIKI** creative studio ecosystem.
+>
+> This project is **not affiliated with, endorsed by, or maintained by** the upstream `gflow-cli` author. Please report any issues related to `gflow-miki-cli` in [this repository's Issues](https://github.com/ottomachineee/gflow-miki-cli/issues) rather than upstream.
+>
+> **`gflow-miki-cli`** 是基于 MIT 开源项目 [**ffroliva/gflow-cli**](https://github.com/ffroliva/gflow-cli)（`v0.117.0`，原作者 Flavio Oliva）二次开发与独立维护的分支，面向 **MIKI** 生态提供可插拔的 Google Flow CLI 能力，与原项目无隶属关系。原项目版权声明完整保留于 [LICENSE](./LICENSE)。
+
+### Install & Upgrade / 安装与升级
+
+```bash
+# Install / 首次安装
+uv tool install git+https://github.com/ottomachineee/gflow-miki-cli.git
+
+# Upgrade / 一键升级
+uv tool install --upgrade git+https://github.com/ottomachineee/gflow-miki-cli.git
+```
+
+### Key Changes Over Upstream `gflow-cli` v0.117.0
+
+- **Independent binary name**: installs exclusively as `gflow-miki-cli` (zero conflict with upstream `gflow` / `gflow-cli`).
+- **14 aspect ratios**: full support for `9:16`, `16:9`, `1:1`, `4:3`, `3:4`, `2:3`, `3:2`, `4:5`, `5:4`, `21:9`, `1:4`, `4:1`, `1:8`, `8:1`.
+- **Nano Banana 3 `--resolution`**: supports `--resolution 1k|2k` generation control.
+- **8K Upscale**: supports `gflow-miki-cli image upscale --scale 8k` (for Nano Banana 3 2K source images).
+- **Region detection & region edit**: adds `image regions` and `image region-edit` (`direct i2i` first with Flow two-stage UI fallback).
+
+See [README.miki.md](./README.miki.md) for Chinese usage notes. Below is the original upstream documentation from `ffroliva/gflow-cli` `v0.117.0`.
+
+---
+
 <!-- mcp-name: io.github.ffroliva/gflow-cli -->
 
-# gflow-cli: MCP server and CLI for Google Flow (Veo 3.1, Omni, Nano Banana)
+## Upstream Documentation (`ffroliva/gflow-cli` v0.117.0)
 
 **English** | [简体中文](https://github.com/ffroliva/gflow-cli/blob/main/README.zh-CN.md) | [Português (Brasil)](https://github.com/ffroliva/gflow-cli/blob/develop/README.pt-BR.md)
 
