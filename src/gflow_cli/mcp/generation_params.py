@@ -1,0 +1,263 @@
+"""Parameter validation and payload helpers shared by the MCP generation tools.
+
+Kept out of :mod:`gflow_cli.mcp.tools`, which re-binds each under its historical private
+name, so the tool module does not grow.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+import click
+import structlog
+from pydantic import Field, ValidationError
+
+from gflow_cli._cli_helpers import image_upscale_route, resolve_tool_specs, upscale_route
+from gflow_cli.api.generation_route import Route
+from gflow_cli.api.submit_policy import VisibilitySetting
+from gflow_cli.config import UiMode
+from gflow_cli.data.models import AssetLookup
+from gflow_cli.error_docs import mcp_docs_pointer
+from gflow_cli.errors import NextAction, outcome_members
+from gflow_cli.tools.invocation import ToolInvocation
+from gflow_cli.tools.registry import tool_names
+
+log = structlog.get_logger()
+
+_BAD_PARAM_TYPE = "https://gflow-cli.dev/errors/bad-parameter"
+
+
+def bad_param(
+    title: str, detail: str, *, errors: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Build the standard RFC 9457 bad-parameter (400) error envelope.
+
+    ``errors`` (#1808) lists each violation as ``{field, rule, limit}``."""
+    return {
+        "status": "error",
+        "error": {
+            "type": _BAD_PARAM_TYPE,
+            "title": title,
+            "status": 400,
+            "detail": detail,
+            "docs": mcp_docs_pointer(_BAD_PARAM_TYPE),
+            **outcome_members("no", "fix_input"),
+            **({"errors": errors} if errors else {}),
+        },
+    }
+
+
+def profile_error(
+    slug: str,
+    title: str,
+    detail: str,
+    *,
+    next_action: NextAction,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build an MCP profile-resolution error envelope with ``docs`` attached."""
+    problem_type = f"https://gflow-cli.dev/errors/{slug}"
+    return {
+        "status": "error",
+        "error": {
+            "type": problem_type,
+            "title": title,
+            "status": 400,
+            "detail": detail,
+            "docs": mcp_docs_pointer(problem_type),
+            **(extra or {}),
+            **outcome_members("no", next_action),
+        },
+    }
+
+
+#: The twin of the CLI's ``--browser-visibility`` (GFLOW_CLI_BROWSER_VISIBILITY when unset).
+BrowserVisibilityParam = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Browser window policy for this job; overrides GFLOW_CLI_BROWSER_VISIBILITY. "
+            "'auto' (the default): shapes the direct path can send run with a headless "
+            "browser that only mints the reCAPTCHA token, and a refusal Flow did not charge "
+            "is retried once from a new headless browser; shapes it cannot send open a "
+            "visible browser, except the Flow UI shapes that run headless, listed with "
+            "their conditions in gflow://docs/browser-modes. "
+            "'headed' "
+            "always shows the window. 'headless' also runs other Flow UI shapes headless, "
+            "which is unsupported. "
+            "Case-insensitive; any other value is a 400."
+        )
+    ),
+]
+
+
+def browser_visibility(value: str | None) -> str | dict[str, Any] | None:
+    """``browser_visibility`` lower-cased, ``None`` when unset, or the 400 envelope."""
+    if value is None:
+        return None
+    allowed = [v.value for v in VisibilitySetting]
+    if (norm := value.lower()) not in allowed:
+        return bad_param("Invalid browser_visibility", f"Expected one of {allowed}, got {value!r}.")
+    return norm
+
+
+def visibility_setting(value: str | None) -> VisibilitySetting | None:
+    """A validated ``browser_visibility`` as the setting, ``None`` when unset or empty."""
+    return VisibilitySetting(value) if value else None
+
+
+def path_fields(asset: AssetLookup | None) -> dict[str, Any]:
+    """Which path produced a result, as the CLI's ``--json`` reports it (Task 17)."""
+    if asset is None:
+        return {"route": None, "visibility": None, "retried": False}
+    meta = asset.metadata_json
+    transport_route = "direct" if meta.get("transport") == "direct_http" else "ui"
+    return {
+        "route": meta.get("route") or transport_route,
+        "visibility": meta.get("visibility"),
+        "retried": meta.get("retried") is True,
+    }
+
+
+def validate_image_ui_and_thinking(
+    ui_mode: str | None, thinking_level: str | None
+) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    norm_ui = None
+    if ui_mode is not None:
+        norm_ui = ui_mode.lower()
+        if norm_ui not in {m.value for m in UiMode}:
+            return (
+                None,
+                None,
+                bad_param(
+                    "Invalid ui_mode",
+                    f"Expected one of {[m.value for m in UiMode]}, got {norm_ui!r}.",
+                ),
+            )
+    norm_think = None
+    if thinking_level is not None:
+        from gflow_cli.api.image import ThinkingLevel
+
+        try:
+            resolved = ThinkingLevel.from_cli(thinking_level)
+        except ValueError:
+            return (
+                None,
+                None,
+                bad_param(
+                    "Invalid thinking_level",
+                    f"Expected one of {[t.value for t in ThinkingLevel]}, got {thinking_level!r}.",
+                ),
+            )
+        norm_think = resolved.value if resolved is not None else None
+    return norm_ui, norm_think, None
+
+
+@dataclass(frozen=True)
+class VideoPayloadInputs:
+    """A ``gflow_generate_video`` call's options, as the queued payload carries them."""
+
+    prompt: str
+    mode: str
+    aspect: str
+    count: int
+    model: str | None
+    duration: int | None
+    resolution: str | None
+    tool_specs: Any
+    project: str | None
+    project_name: str | None
+    output: str | None = None
+    ui_mode: str | None = None
+    reference_entities: list[str] | None = None
+    reference_entity_names: list[str] | None = None
+    max_credits: int | None = None
+
+
+def build_video_payload(inputs: VideoPayloadInputs) -> dict[str, Any]:
+    """The queued video payload: the required keys, then every option that is set."""
+    i = inputs
+    payload: dict[str, Any] = {
+        "prompt": i.prompt,
+        "mode": i.mode,
+        "aspect": i.aspect,
+        "count": i.count,
+    }
+    names = list(i.reference_entity_names) if i.reference_entity_names else None
+    refs = list(i.reference_entities) if i.reference_entities else None
+    payload.update(
+        {
+            key: value
+            for key, value in (
+                ("ui_mode", i.ui_mode),
+                ("model", i.model),
+                ("duration", i.duration),
+                ("resolution", i.resolution),
+                ("project_id", i.project),
+                ("project_name", i.project_name),
+                ("output_file", i.output),
+                ("max_credits", i.max_credits),
+                ("tool_specs", list(i.tool_specs) if i.tool_specs else None),
+                ("reference_entities", refs),
+                ("reference_entity_names", names),
+            )
+            if value is not None
+        }
+    )
+    return payload
+
+
+def upscale_route_for(
+    settings: Any, profile_dir: Path, media_id: str, scale: str, kind: str
+) -> Route:
+    """The route an upscale takes, with no network read: a video upscale routes on its local
+    catalog row, an image upscale on the settings. ``upscale_visibility`` decides the launch."""
+    if kind != "video":
+        return image_upscale_route(scale)
+    from gflow_cli.api._flow_media_edit import upscale_catalog_row  # noqa: PLC0415
+
+    return upscale_route(scale, upscale_catalog_row(settings, profile_dir, media_id))
+
+
+def adapt_tools(
+    tools: list[dict[str, Any]] | None, *, category: Literal["image", "video"]
+) -> tuple[str, ...] | dict[str, Any]:
+    """Validate + adapt MCP ``tools`` items to CLI specs, never echoing input."""
+    if not tools:
+        return ()
+    tool_names()  # a broken user tool file is a configuration error even if an item is misshapen
+    specs: list[str] = []
+    for index, item in enumerate(tools):
+        try:
+            spec = ToolInvocation.model_validate(item).to_spec()
+            resolve_tool_specs((spec,), category=category)  # the CLI's pre-network checks
+            specs.append(spec)
+        except click.UsageError:
+            # The message quotes the agent's own names, so only the index goes back (#1831).
+            log.warning("mcp.tool.unknown_tool", index=index, category=category)
+            msg = (
+                f"Item {index} in 'tools' names a tool, option or style that does not exist "
+                f"for {category} generation; gflow_list_tools lists tools, options and styles."
+            )
+            return _invalid_tools(msg, rule="registered")
+        except ValidationError as exc:
+            errors = exc.errors(include_input=False, include_context=False)
+            errs = [{"type": e["type"], "loc": list(e["loc"][:1])} for e in errors]
+            log.warning("mcp.tool.invalid_tools", index=index, errors=errs)
+            reason = next(
+                (e["msg"] for e in errors if e["type"] in ("invalid_panels", "invalid_option")),
+                "each item must be {'name': <slug>, 'options': {k: v}}.",
+            )
+            msg = f"Item {index} in 'tools' is invalid: {reason}"
+            return _invalid_tools(msg, rule="schema")
+    return tuple(specs)
+
+
+def _invalid_tools(detail: str, *, rule: str) -> dict[str, Any]:
+    member: dict[str, Any] = {"field": "tools", "rule": rule, "limit": None}
+    return {
+        "status": "invalid_tools",
+        "error": bad_param("Invalid Tools", detail, errors=[member])["error"],
+    }
